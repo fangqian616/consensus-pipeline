@@ -34,6 +34,8 @@ def register(add):
                 },
             },
             "evidence": mapping,
+            "require_sources": {"type": "boolean"},
+            "weight_pct": {"type": "integer", "minimum": 0, "maximum": 99},
             "rounds": {"type": "integer", "minimum": 2, "maximum": 8},
         },
         "topic",
@@ -55,6 +57,7 @@ def register(add):
             "reply": {"type": "string"},
             "sources": strings,
             "blocks": mapping,
+            "resolutions": mapping,
             "next_step": string,
         },
         "scores",
@@ -91,7 +94,7 @@ def register(add):
     tool(
         "submit_decision",
         "Record one role's assessment. Scores must cover every option and criterion "
-        "or be null to abstain. Reply is required after round 1. Blocks map option names to objections.",
+        "or be null to abstain. Reply is required after round 1. Blocks persist. Resolve only your own open IDs via resolutions mapping IDs to reasons.",
         obj(
             {
                 "id": string,

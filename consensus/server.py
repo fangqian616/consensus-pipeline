@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import sessions
 from .demo import demo, example
-from .report import markdown
+from .report import diagnostics, markdown
 
 ACTIONS = {
     "list": sessions.recent,
@@ -63,6 +63,9 @@ class Handler(BaseHTTPRequestHandler):
             result = ACTIONS[self.path[1:]](**args)
         except (ValueError, KeyError, TypeError) as exc:
             return self.send_data({"error": str(exc)}, status=400)
+        if isinstance(result, dict) and "history" in result:
+            for rnd in result["history"]:
+                rnd["notes"] = list(diagnostics(rnd))
         self.send_data(result)
 
 

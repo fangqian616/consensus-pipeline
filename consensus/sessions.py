@@ -56,9 +56,13 @@ def pending_task(id, role):
 
 
 def respond(id, round, role, response):
+    return record(id, round, role, response, model=None)
+
+
+def record(id, round, role, response, *, model):
     with _database() as db:
         db.execute("BEGIN IMMEDIATE")
-        state = engine.submit(_load(db, id), round, role, response)
+        state = engine.submit(_load(db, id), round, role, response, model=model)
         db.execute(
             "UPDATE sessions SET data=? WHERE id=?",
             (json.dumps(state, ensure_ascii=False), id),

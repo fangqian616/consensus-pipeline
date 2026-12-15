@@ -86,7 +86,9 @@ def run(id, profiles, budget):
         role = view["waiting"][0]
         task = sessions.pending_task(id, role)
         reply = complete(task, routes[role])
-        view = sessions.respond(id, task["round"], role, reply)
+        view = sessions.record(id, task["round"], role, reply, model=routes[role][1])
         if view["stop"]:
             break
+    if not view["stop"]:
+        return {**view, "pause": "call_limit"}
     return view

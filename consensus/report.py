@@ -6,6 +6,8 @@ LABELS = {
     "blocked": "存在执行阻碍",
     "unanimous": "本轮首选一致",
     "disputed": "仍有分歧",
+    "fragile": "首选一致，权重敏感",
+    "missing_sources": "材料引用不足",
     "unstable": "首选尚未稳定",
 }
 
@@ -14,6 +16,56 @@ def _cell(value):
     import html
 
     return html.escape(str(value)).replace("|", "&#124;").replace("\n", " ")
+
+
+def diagnostics(rnd):
+    """Plain-text explanations shared by the local browser and Markdown."""
+    d = rnd.get("checks")
+    if not d:
+        return
+    if rnd["voters"]:
+
+        def group(key):
+            return " / ".join(d[key]) or "无唯一胜者"
+
+        yield ("方法分歧　" if d["conflict"] else "方法一致　") + (
+            f"均分 {group('mean')} · 中位数 {group('median')} · 排序积分 {group('borda')} · 两两对决 {group('condorcet')}"
+        )
+        for diff in d.get("disagreements", []):
+            yield (
+                f"「{diff['criterion']}」上，{'、'.join(diff['for_a'])}更看好「{diff['a']}」，"
+                f"{'、'.join(diff['for_b'])}更看好「{diff['b']}」。"
+            )
+        for role, options in d["leave_one_out"].items():
+            yield f"剔除「{role}」后，均分领先者变为 {' / '.join(options)}。"
+        if d["stress"]:
+            risk = d["stress"][0]
+            yield (
+                f"首个平局临界点约为 ±{risk['critical_pct']}%。降低「{'、'.join(risk['decrease'])}」并提高「{'、'.join(risk['increase'])}」的权重，"
+                f"「{risk['rival']}」的均分可追平「{rnd['leader']}」。"
+            )
+        if rnd["leader"] and d["weight_pct"]:
+            changed = any(r["at_risk"] for r in d["stress"])
+            yield (
+                f"各权重相对浮动 ±{d['weight_pct']}% 时，均分第一{'可能改变或并列' if changed else '保持不变'}。"
+                + (
+                    "首选可能变化的评审　" + "、".join(d["fragile_roles"])
+                    if d["fragile_roles"]
+                    else ""
+                )
+            )
+    cov = rnd["coverage"]
+    yield (
+        f"引用 {len(cov['used'])} 个材料编号，按文本去重后 {cov['distinct_texts']} 份。"
+        + ("未引用材料的评分者　" + "、".join(cov["uncited"]) if cov["uncited"] else "")
+    )
+    for model, roles in cov["models"].items():
+        if len(roles) > 1:
+            yield f"「{'、'.join(roles)}」共用模型名 {model}，意见可能相关。"
+    for b in rnd["blocks"]:
+        yield f"待处理 {b['id']} · {b['role']} · {b['option']}　{b['reason']}"
+    for b in rnd["closed"]:
+        yield f"已解除 {b['id']} · {b['role']} · {b['option']}　{b['explanation']}"
 
 
 def markdown(view):
@@ -26,6 +78,8 @@ def markdown(view):
             _cell(choice["reason"]),
             "",
         ]
+    if view.get("rules_version") == 1:
+        lines += ["旧版记录，未按新版规则重算。", ""]
     if view["recommendation"]:
         lines += [
             "**共同建议**　" + _cell(view["recommendation"]),
@@ -35,7 +89,10 @@ def markdown(view):
         lines += [
             "**保留决策**　"
             + LABELS[view["history"][-1]["outcome"]]
-            + "。已达到轮数上限，交由决策人判断。"
+            + {
+                "conditional": "。连续两轮权重敏感，请先确认权重。",
+                "stalled": "。连续三轮未有变化，暂停重复评审。",
+            }.get(view["stop"], "。已达到轮数上限，交由决策人判断。")
         ]
     else:
         lines += [
@@ -63,6 +120,9 @@ def markdown(view):
             )
     for rnd in reversed(view["history"]):
         lines += ["", f"## 第 {rnd['number']} 轮 · {LABELS[rnd['outcome']]}", ""]
+        for note in diagnostics(rnd):
+            lines.append("- " + _cell(note))
+        lines.append("")
         if rnd["ranking"]:
             lines += [
                 "| 方案 | 综合分 | 首选票 | "
@@ -76,6 +136,13 @@ def markdown(view):
                 + " | ".join(str(row["criteria"][k]) for k in cfg["criteria"])
                 + " |"
             )
+        checks = rnd.get("checks", {})
+        if checks.get("pairs"):
+            lines += ["", "两两对决（前者胜、后者胜、平票）", ""]
+            for pair in checks["pairs"]:
+                lines.append(
+                    f"- {_cell(pair['a'])} vs {_cell(pair['b'])}　{pair['left']} / {pair['right']} / {pair['tied']}"
+                )
         for key, alternatives in rnd.get("sensitivity", {}).items():
             lines += [
                 "",

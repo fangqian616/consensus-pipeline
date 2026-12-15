@@ -8,6 +8,8 @@ const labels = {
   blocked: "首选方案存在阻碍",
   unanimous: "本轮首选一致",
   disputed: "仍有分歧",
+  fragile: "首选一致，权重敏感",
+  missing_sources: "材料引用不足",
   unstable: "首选尚未稳定",
 };
 let current;
@@ -124,7 +126,8 @@ async function create(name) {
   ${area("criteria", "评价标准 = 权重 <small>越高越好</small>", pairs(c.criteria), 3)}</div>
   ${area("roles", "角色 = 职责 <small>每行一位评审</small>", pairs(c.roles), 3)}
   ${area("evidence", "材料编号 = 内容 <small>可选，每行一条</small>", pairs(c.evidence || {}))}
-  <div class="row"><label>最多轮数<input id="rounds" type="number" min="2" max="8" value="${c.rounds ?? 3}"></label>
+  <label><input id="require" type="checkbox">评分者须引用材料才能形成共同建议，解除异议时也须引用</label>
+  <div class="row"><label>权重相对扰动 ± %<input id="weight" type="number" min="0" max="99" value="10"></label><label>最多轮数<input id="rounds" type="number" min="2" max="8" value="${c.rounds ?? 3}"></label>
   <button id="start" class="primary">创建决策 →</button></div></section>`;
   bind("launch", () => create("launch"));
   bind("story", () => create("storyboard"));
@@ -139,6 +142,8 @@ async function create(name) {
           roles: mapping("roles"),
           evidence: mapping("evidence"),
           rounds: +$("rounds").value,
+          weight_pct: $("weight").valueAsNumber,
+          require_sources: $("require").checked,
         },
       }),
     ),
@@ -178,7 +183,9 @@ function roundView(r, c) {
           .join("")}</tr></thead><tbody>${t}</tbody></table></div>`
       : "全员弃权"
   }
-  ${r.blocks.map((b) => "<blockquote>" + esc(b.role) + " · " + esc(b.option) + "　" + esc(b.reason) + "</blockquote>").join("")}
+  ${r.notes?.map((note) => "<p>" + esc(note) + "</p>").join("") || ""}
+  ${r.checks?.pairs?.length ? `<details><summary>两两对决 · 前者胜 / 后者胜 / 平票</summary>${r.checks.pairs.map((x) => `<p>${esc(x.a)} vs ${esc(x.b)}　${x.left} / ${x.right} / ${x.tied}</p>`).join("")}</details>` : ""}
+  ${r.checks ? "" : r.blocks.map((b) => "<blockquote>" + esc(b.role) + " · " + esc(b.option) + "　" + esc(b.reason) + "</blockquote>").join("")}
   ${Object.entries(r.sensitivity || {})
     .map(
       ([k, opts]) =>
@@ -204,9 +211,10 @@ async function render(view) {
   ${
     view.stop
       ? `<div class="notice ${view.recommendation ? "good" : ""}"><strong>${view.recommendation ? "共同建议 · " + esc(view.recommendation) : "交由决策人判断 · " + labels[end.outcome]}</strong>
-  ${view.recommendation ? "连续两轮所有角色的唯一首选相同，且该方案没有待处理的执行阻碍。" : "已跑完预定轮次，未形成稳定一致意见。"}</div>`
+  ${view.recommendation ? "连续两轮所有角色的唯一首选相同，且该方案没有待处理的执行阻碍。" : { conditional: "连续两轮对权重敏感，请先确认取舍。", stalled: "连续三轮没有变化，已停止重复评审。" }[view.stop] || "已跑完预定轮次，未形成稳定一致意见。"}</div>`
       : ""
   }
+  ${view.rules_version === 1 ? "<p>旧版记录，未按新版规则重算。</p>" : ""}
   <details><summary>角色、材料和会话 ID</summary><p>${esc(pairs(c.roles))}</p><p>${esc(pairs(c.evidence))}</p><code>${view.id}</code></details>
   <div id="active"></div>
   ${
@@ -262,7 +270,9 @@ async function form(view) {
   $("form").textContent = "正在加载角色任务…";
   const task = await api("task", { id: view.id, role });
   if (current !== view || $("role").value !== role) return;
+  const owned = task.input.open_issues.filter((b) => b.role === role);
   $("form").innerHTML = `<p>${esc(c.roles[role])}</p>
+  ${task.input.focus.map((s) => "<blockquote>" + esc(s) + "</blockquote>").join("")}
     <details><summary>交给外部 AI 评审</summary>
     <p>复制下方任务到单独的会话，将返回的 JSON 粘贴到此处。提交前请检查材料是否适合分享。</p>
     <pre id="prompt">${esc(task.system + "\n" + JSON.stringify(task.input, null, 2))}</pre>
@@ -274,7 +284,8 @@ async function form(view) {
     ${area("reason", "判断依据")}${area("challenge", "首选方案面临的最强质疑")}
     ${view.round > 1 ? area("reply", "回应上轮质疑，说明改判或维持的原因") : ""}
     ${area("step", "下一步核查")}${area("blocks", "受阻方案 = 原因 <small>可选，每行一项</small>")}
-    <label>材料编号 <small>可选，用逗号分隔</small><input id="sources" placeholder="${esc(Object.keys(c.evidence).join(", "))}"></label>
+    ${owned.map((b, i) => area("resolve" + i, esc("解除 " + b.id + " · " + b.option + " 的理由（留空则保留）"))).join("")}
+    <label>材料编号 <small>${c.require_sources ? "要求引用" : "可选"}，用逗号分隔</small><input id="sources" placeholder="${esc(Object.keys(c.evidence).join(", "))}"></label>
     <button class="primary" id="submit">提交本轮意见</button>`;
   const send = async (response) =>
     render(
@@ -310,6 +321,11 @@ async function form(view) {
       reply: $("reply")?.value || "",
       next_step: $("step").value,
       blocks: mapping("blocks"),
+      resolutions: Object.fromEntries(
+        owned
+          .map((b, i) => [b.id, $("resolve" + i).value.trim()])
+          .filter(([, v]) => v),
+      ),
       sources: $("sources")
         .value.split(/[,，]/)
         .map((x) => x.trim())

@@ -185,6 +185,15 @@ class Persistence(unittest.TestCase):
             r = models.run(k, p, 1)
             self.assertEqual(call.call_count, 1)
             self.assertEqual(r["round"], 2)
+            self.assertEqual(r["pause"], "call_limit")
+            self.assertIsNone(sessions.get(k)["stop"])
+            self.assertEqual(
+                r["history"][0]["coverage"]["models"], {"local": ["x", "y"]}
+            )
+            self.assertNotIn(
+                "model", sessions.pending_task(k, "x")["input"]["previous"]["y"]
+            )
+            self.assertIn("共用模型名", markdown(r))
 
     def test_real_local_chat_endpoint(self):
         requests = []
