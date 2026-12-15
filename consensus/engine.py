@@ -2,6 +2,7 @@
 
 from collections import Counter
 from fractions import Fraction
+from itertools import pairwise
 
 DEFAULT_ROLES = {
     "执行负责人": "核对方案能否落地、依赖条件、时间和成本。",
@@ -217,7 +218,7 @@ def submit(state, number, role, response):
 
 def changes(history):
     """Keep changes of mind and the role's own explanation traceable."""
-    for before, after in zip(history, history[1:]):
+    for before, after in pairwise(history):
         for role, preference in after["preferences"].items():
             old = before["preferences"][role]
             if old != preference:
