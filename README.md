@@ -21,7 +21,9 @@ Create a question with 2–10 options, 1–12 criteria with integer weights from
 
 Reviewers score every option on each criterion from 1 to 5, or explicitly abstain. The engine takes a weighted average within each review and an equal-weight average across scoring reviewers. Ties do not count as unique first choices. Rankings use exact scores. A diagnostic shows when omitting one criterion changes the lead.
 
-A round stays hidden until all roles respond. Later rounds receive the previous round's replies and require a response to objections. Each reviewer should restate unresolved blockers. A recommendation requires the same unique first choice from **every** reviewer for two consecutive rounds with no blocker on that option in either round. Otherwise the round limit ends the debate without a recommendation.
+A round stays hidden until all roles respond. Later rounds receive the previous round's replies and require a response to objections. Blockers carry forward until the originating role explicitly supplies an explanation in a resolutions map keyed by open issue ID. A recommendation requires the same unique first choice from every reviewer for two consecutive rounds. In both rounds, it must be unblocked and remain the unique leader for each reviewer and the group under independent relative weight variation (weight_pct, default 10, integer 0–99). Set require_sources to true with registered materials to require citations for recommendations and resolutions.
+
+Two consecutive fragile rounds with the same unanimous leader produce a conditional outcome without a recommendation. Three identical rounds can stop a stalled discussion. A per-command model call limit pauses an unfinished run. Check the [algorithm notes](docs/decision_rules.md) for tie handling, disagreement prompts, median, Borda, Condorcet, reviewer influence and examples.
 
 Inspect changed preferences, dissent and next checks. A human can then record a different choice or defer once in the UI. Nothing executes the choice. Markdown and JSON exports contain published rounds only. The system checks registered evidence IDs. It cannot establish that a claim is true or that reviewers are independent.
 
@@ -68,7 +70,7 @@ Treat final_report.md as a draft. Inspect citation_verification.json for coverag
 ## Tests
 
 ```sh
-python -S -m unittest tests.test_decisions
+python -S -m unittest tests.test_decisions tests.test_algorithms
 python -m unittest discover -v
 ```
 
