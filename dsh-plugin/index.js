@@ -361,7 +361,7 @@ async function findReport(root, topic) {
       if (!e.isDirectory()) continue;
       const runDir = join(dir, e.name);
       if (!needles.some((n) => e.name.includes(n))) continue;
-      for (const fname of ['final_report_validated.md', 'final_report.md', 'consensus_report.md', 'report.md']) {
+      for (const fname of ['final_report_validated.md', 'final_report_review.md', 'final_report.md', 'consensus_report.md', 'report.md']) {
         const p = join(runDir, fname);
         try {
           const st = await stat(p);

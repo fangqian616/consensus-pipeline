@@ -253,7 +253,7 @@ h3.section { margin:0 0 10px; font-size:14px; }
             var conf = Math.round((d.overall_confidence||0)*100);
             confVal = conf + '%';
             confColor = conf>=67 ? 'var(--ok)' : (conf>=40 ? '#e6a23c' : 'var(--err)');
-            confLabel = '总体置信度';
+            confLabel = '计分项加权支持率';
           }
           var html = '<div class="ov">'
             + '<div class="ov-box"><div class="ov-val" style="color:'+confColor+'">'+confVal+'</div><div class="ov-lab">'+confLabel+'</div></div>'

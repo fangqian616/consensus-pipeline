@@ -325,7 +325,7 @@ def generate_academic_pdf(
     )
 
     # Read Markdown and convert to PDF
-    md_path = result["markdown"]
+    md_path = result["final_report"]
     with open(md_path, "r", encoding="utf-8") as f:
         md_content = f.read()
 

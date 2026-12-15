@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 # v0.12.11: build fingerprint — stamped into every report verify() produces and
 # shown by the UI next to the confidence score, so a stale deployed verifier
 # (app.py newer than this file) is identifiable from a single screenshot.
-VERIFIER_BUILD = "v0.12.18"
+VERIFIER_BUILD = "v0.14.0"
 
 # v0.13: optional progress hook — CLI/UI runners install fn(stage, done, total) to
 # report coarse progress during resolve()/verify(); the library itself stays
@@ -185,6 +185,8 @@ class CitationVerificationReport:
     total_references: int = 0
     resolved_references: int = 0   # How many refs got abstracts
     total_citations: int = 0       # Citation contexts found
+    checked_contexts: int = 0
+    skipped_claims: int = 0
     total_claims: int = 0          # Atomic claims decomposed
     verified: int = 0
     partially_verified: int = 0
@@ -213,7 +215,7 @@ class CitationVerificationReport:
 
     def to_dict(self) -> dict:
         import dataclasses
-        return dataclass.asdict(self) if hasattr(dataclass, 'asdict') else dataclasses.asdict(self)
+        return dataclasses.asdict(self)
 
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
@@ -334,7 +336,7 @@ class CitationParser:
     @classmethod
     def _split_sentences(cls, text: str) -> List[str]:
         """Split text into sentences, handling Chinese and English punctuation."""
-        parts = re.split(r'(?<=[。；！？.!?])\s*', text)
+        parts = re.split(r'(?<=[。；！？!?])\s*|(?<=\.)(?!\d)\s+', text)
         return [p.strip() for p in parts if p.strip()]
 
     @classmethod
@@ -381,24 +383,13 @@ class CitationParser:
     @classmethod
     def _find_reference_section(cls, text: str) -> str:
         """Find the references/bibliography section of the report."""
-        # Common section headers
-        patterns = [
-            r'(?i)#{1,3}\s*(?:references|bibliography|参考文献|引用文献|文献列表)\s*\n(.*?)(?=\n#{1,3}\s|\Z)',
-            r'(?i)\n(?:references|bibliography|参考文献|引用文献|文献列表)\s*\n(.*?)(?=\n#{1,3}\s|\Z)',
-        ]
-        for pat in patterns:
-            m = re.search(pat, text, re.DOTALL)
-            if m:
-                return m.group(1)
-
-        # Fallback: last 30% of text if it contains many numbered entries
-        tail_start = int(len(text) * 0.7)
-        tail = text[tail_start:]
-        numbered_count = len(re.findall(r'^\s*\[?\d+\]?', tail, re.MULTILINE))
-        if numbered_count >= 3:
-            return tail
-
-        return ""
+        header = re.search(
+            r'(?im)^(?:#{1,3}[ \t]*)?(?:[\d一二三四五六七八九十]+[、.．][ \t]*)?'
+            r'(?:references|bibliography|参考文献|引用文献|文献列表)[ \t]*$', text)
+        if not header:
+            return ""
+        # Preserve tier subsections (### S / A / B) and stop at any appendix.
+        return re.split(r'(?m)^#{1,2}\s+', text[header.end():], maxsplit=1)[0]
 
     @classmethod
     def _guess_title(cls, ref_text: str) -> str:
@@ -1143,10 +1134,27 @@ If no decomposable factual claims exist, output: {"claims": []}"""
                     if depth == 0:
                         return json.loads(response[brace_start:i + 1])
 
-        return {"claims": []}
+        raise ValueError("Invalid JSON response")
 
 
 # ── NLI Verifier ─────────────────────────────────────────────────────────────
+
+def _passages(fulltext, claim):
+    """Bound the prompt and expose section offsets. This is not exhaustive reading."""
+    if len(fulltext) <= 4000:
+        return fulltext
+    terms = set(re.findall(r"[a-z0-9]{3,}", claim.lower())) | set(
+        re.findall(r"(?=([\u4e00-\u9fff]{2}))", claim))
+    chunks = [(i, fulltext[i:i+950]) for i in range(0, len(fulltext), 900)]
+    def relevance(chunk):
+        text = chunk[1].casefold()
+        return sum(k in text for k in terms)
+    best = sorted(chunks, key=relevance, reverse=True)[:3]
+    last = (len(fulltext)-950,fulltext[-950:])
+    if all(abs(last[0]-i)>400 for i, _ in best):
+        best.append(last)
+    return "\n".join(f"(offset {i}) {chunk}" for i, chunk in sorted(best))
+
 
 class NLIVerifier:
     """Verify atomic claims against cited paper abstracts using NLI."""
@@ -1270,12 +1278,12 @@ Output JSON:
         for ref_idx in claim.cited_indices:
             ref = references.get(ref_idx)
             if not ref:
-                continue
+                raise ValueError(f"Missing reference [{ref_idx}]")
 
             if ref.abstract:
                 nli = self._check_nli(claim.text, ref)
                 # v0.13: abstract neutral → try OA full text before giving up
-                if nli.label == "neutral" and self.fulltext_fetcher and ref.doi:
+                if nli.label == "neutral" and not nli.nli_error and self.fulltext_fetcher and ref.doi:
                     nli = self._upgrade_to_fulltext(claim.text, ref, nli)
             else:
                 # No abstract retrievable — fall back to conservative title-level
@@ -1319,12 +1327,14 @@ Output JSON:
             )
             parsed = AtomicFactDecomposer._parse_json_response(response)
 
-            label = parsed.get("label", "neutral").lower().strip()
+            label = parsed["label"].lower().strip()
             if label not in ("entail", "contradict", "neutral"):
-                label = "neutral"
+                raise ValueError("Invalid NLI label")
 
-            result.label = label
-            result.confidence = float(parsed.get("confidence", 0.5))
+            confidence = float(parsed.get("confidence", 0.5))
+            if not 0 <= confidence <= 1:
+                raise ValueError("Invalid confidence")
+            result.label, result.confidence = label, confidence
             result.explanation = parsed.get("explanation", "")
         except Exception as e:
             result.explanation = f"Title-level check failed: {e}"
@@ -1350,13 +1360,13 @@ Output JSON:
             return prev_nli  # paywalled / fetch failed → honest needs-fulltext
         ref.fulltext = fulltext
         ft = self._check_nli_fulltext(claim_text, ref)
-        if ft.label in ("entail", "contradict"):
+        if ft.nli_error or ft.label in ("entail", "contradict"):
             return ft
         # Full text also neutral → classify 引用错位 vs 断言拔高.
         if ft.related is False:
             ft.explanation = (ft.explanation or "").rstrip() + " [引用错位：论文主题与断言不相关]"
         else:
-            ft.explanation = (ft.explanation or "").rstrip() + " [断言拔高：论文相关但措辞过强，未明确支持]"
+            ft.explanation = (ft.explanation or "").rstrip() + " [正文节选未明确支持，需复核]"
         return ft
 
     def _check_nli_fulltext(self, claim_text: str, ref: Reference) -> NLIResult:
@@ -1379,7 +1389,7 @@ Output JSON:
             claim=claim_text,
             title=ref.title,
             authors=ref.authors or ("（未获取）" if self.language == "zh" else "N/A"),
-            fulltext=(ref.fulltext or "")[:4000],  # Truncate long full text
+            fulltext=_passages(ref.fulltext, claim_text),
         )
 
         try:
@@ -1389,12 +1399,14 @@ Output JSON:
             )
             parsed = AtomicFactDecomposer._parse_json_response(response)
 
-            label = parsed.get("label", "neutral").lower().strip()
+            label = parsed["label"].lower().strip()
             if label not in ("entail", "contradict", "neutral"):
-                label = "neutral"
+                raise ValueError("Invalid NLI label")
 
-            result.label = label
-            result.confidence = float(parsed.get("confidence", 0.5))
+            confidence = float(parsed.get("confidence", 0.5))
+            if not 0 <= confidence <= 1:
+                raise ValueError("Invalid confidence")
+            result.label, result.confidence = label, confidence
             result.explanation = parsed.get("explanation", "")
             _rel = parsed.get("related")
             if isinstance(_rel, bool):
@@ -1436,12 +1448,14 @@ Output JSON:
             )
             parsed = AtomicFactDecomposer._parse_json_response(response)
 
-            label = parsed.get("label", "neutral").lower().strip()
+            label = parsed["label"].lower().strip()
             if label not in ("entail", "contradict", "neutral"):
-                label = "neutral"
+                raise ValueError("Invalid NLI label")
 
-            result.label = label
-            result.confidence = float(parsed.get("confidence", 0.5))
+            confidence = float(parsed.get("confidence", 0.5))
+            if not 0 <= confidence <= 1:
+                raise ValueError("Invalid confidence")
+            result.label, result.confidence = label, confidence
             result.explanation = parsed.get("explanation", "")
         except Exception as e:
             result.explanation = f"NLI check failed: {e}"
@@ -1486,7 +1500,7 @@ def _is_title_only_unverified(cv: "ClaimVerification") -> bool:
     return (
         cv.status == "unverified"
         and bool(cv.nli_results)
-        and all(getattr(n, "evidence", "abstract") == "title" for n in cv.nli_results)
+        and all(n.evidence == "title" and not n.nli_error for n in cv.nli_results)
     )
 
 
@@ -1500,7 +1514,8 @@ def _is_neutral_only_unverified(cv: "ClaimVerification") -> bool:
     return (
         cv.status == "unverified"
         and bool(cv.nli_results)
-        and any(getattr(n, "evidence", "abstract") != "title" for n in cv.nli_results)
+        and any(n.evidence == "abstract" for n in cv.nli_results)
+        and not any(n.evidence == "fulltext" or n.nli_error for n in cv.nli_results)
     )
 
 
@@ -1554,7 +1569,8 @@ def rederive_report_aggregates(report: "CitationVerificationReport", src: str = 
     # counted the SAME claims twice). Each claim's count appears exactly once.
     _other_unv = report.unverified - report.needs_fulltext - report.insufficient_evidence
     report.summary = (
-        f"Verified {report.total_claims} claims from {report.total_citations} citation contexts "
+        f"Reviewed {report.total_claims} claims, contexts processed "
+        f"{report.checked_contexts}/{report.total_citations}, skipped claims {report.skipped_claims} "
         f"({report.resolved_references}/{report.total_references} references from {src}): "
         f"{report.verified} verified, {report.partially_verified} partially verified, "
         f"{report.contradicted} contradicted"
@@ -1571,7 +1587,7 @@ def rederive_report_aggregates(report: "CitationVerificationReport", src: str = 
     if report.evidence_insufficient:
         report.summary += "。置信度：证据不足（所有断言缺全文/仅标题，无法评分）"
     else:
-        report.summary += f". Overall confidence: {report.overall_confidence:.0%}"
+        report.summary += f". Weighted support among {len(scored)} scored claims: {report.overall_confidence:.0%}"
     if report.abstract_audit:
         report.summary += (f" Abstract audit: {len(report.abstract_audit)} mismatched "
                            f"cached abstract(s) quarantined.")
@@ -1678,23 +1694,6 @@ class CitationVerifier:
             print(f"  [verify] abstract audit skipped: {e}")
             return []
 
-    @staticmethod
-    def _match_papers_to_text(text: str, ref_dict: Dict[int, Reference]) -> List[int]:
-        """Find most relevant paper indices for a text by keyword overlap."""
-        text_words = set(re.findall(r'[a-zA-Z]{4,}|[\u4e00-\u9fff]{2,}', text.lower()))
-
-        scored = []
-        for idx, ref in ref_dict.items():
-            ref_text = (ref.title + " " + ref.abstract).lower()
-            ref_words = set(re.findall(r'[a-zA-Z]{4,}|[\u4e00-\u9fff]{2,}', ref_text))
-            overlap = len(text_words & ref_words)
-            if overlap > 0:
-                scored.append((overlap, idx))
-
-        scored.sort(reverse=True)
-        # Return top 2 most relevant papers
-        return [idx for _, idx in scored[:2]] if scored else []
-
     def verify(
         self,
         report_text: str,
@@ -1707,7 +1706,7 @@ class CitationVerifier:
             report_text: The final report markdown text
             papers_data: Optional pre-fetched paper data from the pipeline's search phase.
                          Each dict should have: title, doi, abstract, authors, year, journal.
-                         When provided, skips reference parsing/resolution and uses these directly.
+                         Matched to explicit bibliography entries by DOI or unique full title.
 
         Returns:
             CitationVerificationReport with per-claim verification results
@@ -1715,104 +1714,48 @@ class CitationVerifier:
         report = CitationVerificationReport()
         report.verifier_build = VERIFIER_BUILD  # v0.12.11+: producer fingerprint
 
-        # ── Build reference list ──
-        if papers_data:
-            # Use pre-fetched papers from pipeline search (have abstracts already)
-            references = []
-            for i, p in enumerate(papers_data, 1):
-                ref = Reference(
-                    index=i,
-                    raw_text=f"{', '.join(p.get('authors', ['Unknown'])[:3])} ({p.get('year', '')}). {p.get('title', '')}. {p.get('journal', '')}",
-                    doi=p.get("doi", ""),
-                    title=p.get("title", ""),
-                    authors=", ".join(p.get("authors", [])[:3]),
-                    year=str(p.get("year", "")),
-                    abstract=p.get("abstract", ""),
-                )
-                references.append(ref)
-            report.total_references = len(references)
-            # v0.12.7: a cached "abstract" that is really citation info (own
-            # title echoed + vol/pp markers, short) can slip past the LLM
-            # audit since it mentions the right title — scrub it here so
-            # resolve() below re-fetches the real abstract.
-            for r in references:
-                if r.abstract and _looks_like_citation_info(r.abstract, r.title):
-                    r.abstract = ""
-            # Backfill missing abstracts (Crossref-sourced papers usually lack
-            # them) instead of silently verifying against nothing.
-            report.resolved_references = self.resolver.resolve(references)
-            # v0.12.5: cached abstracts may belong to the WRONG paper (grafted
-            # by pre-v0.12.3 title search and then persisted in checkpoints) —
-            # audit them, quarantine mismatches, re-resolve via DOI-exact
-            # sources, and write the cleaned abstracts back into the caller's
-            # cache so the fix persists across re-runs.
-            report.abstract_audit = self._audit_abstracts(references)
-            if report.abstract_audit:
-                self.resolver.resolve(references)
-                for _a in report.abstract_audit:
-                    _r = next((r for r in references if r.index == _a["index"]), None)
-                    if _r is not None and _r.abstract:
-                        _a["action"] = "replaced"
-                report.resolved_references = sum(1 for r in references if r.abstract)
-            for _r, _p in zip(references, papers_data):
-                _p["abstract"] = _r.abstract
-        else:
-            # Parse references from bibliography
-            references = self.parser.extract_references(report_text)
-            report.total_references = len(references)
-
-            if not references:
-                report.summary = "No reference list found in report"
-                return report
-
-            # Resolve references (fetch abstracts)
-            resolved = self.resolver.resolve(references)
-            report.resolved_references = resolved
-
-        # Build lookup dict
-        ref_dict = {r.index: r for r in references}
-
-        # ── Extract citation contexts ──
+        entries = self.parser.extract_references(report_text)
         contexts = self.parser.extract_citation_contexts(report_text)
         report.total_citations = len(contexts)
-
-        if not contexts and not papers_data:
-            report.summary = "No citation markers found in report text"
+        report.total_references = len(entries)
+        if not contexts or not entries:
+            report.evidence_insufficient = True
+            report.summary = "Missing explicit citation markers or numbered bibliography. No claims verified."
             return report
-
-        # If no citation contexts but we have papers_data, extract all substantive
-        # paragraphs as contexts (they may reference papers without [N] markers)
-        if not contexts and papers_data:
-            for para in report_text.split("\n\n"):
-                para = para.strip()
-                if len(para) < 60 or para.startswith("#"):
-                    continue
-                # Skip pure list paragraphs
-                if para.count("\n- ") > 3 or para.count("\n* ") > 3:
-                    continue
-                # Skip code-dense / non-verifiable paragraphs
-                if not _is_verifiable_claim(para):
-                    continue
-                # Match paragraph to most relevant papers by keyword overlap
-                # instead of assigning ALL papers (which causes false neutral NLI)
-                relevant_indices = self._match_papers_to_text(para, ref_dict)
-                if relevant_indices:
-                    contexts.append(CitationContext(
-                        text=para,
-                        cited_indices=relevant_indices,
-                        section="",
-                    ))
-            contexts = contexts[:self.max_contexts]
-
-        # Limit contexts to avoid excessive LLM calls
-        contexts = contexts[:self.max_contexts]
-
-        # ── Decompose into atomic claims ──
-        claims = self.decomposer.decompose(contexts)
-        claims = claims[:self.max_claims]
-        report.total_claims = len(claims)
-
+        indices = {r.index for r in entries}
+        cited = {i for context in contexts for i in context.cited_indices}
+        if len(indices) != len(entries) or cited - indices:
+            raise ValueError("Missing or ambiguous citation numbers. Review bibliography.")
+        references = [r for r in entries if r.index in cited]
+        report.total_references = len(references)
+        if papers_data:
+            from academic.identity import bind_cache
+            cache = bind_cache(references, papers_data)
+            for ref in references:
+                item = cache[ref.index]
+                ref.title = item.get("title", "") or ref.title
+                ref.doi = item.get("doi") or ref.doi
+                ref.authors = ", ".join((item.get("authors") or [])[:3])
+                ref.abstract = item.get("abstract") or ""
+                ref.fulltext = item.get("fulltext") or ""
+                if _looks_like_citation_info(ref.abstract, ref.title):
+                    ref.abstract = ""
+        report.resolved_references = self.resolver.resolve(references)
+        if papers_data:
+            report.abstract_audit = self._audit_abstracts(references)
+            if report.abstract_audit:
+                report.resolved_references = self.resolver.resolve(references)
+        ref_dict = {r.index:r for r in references}
+        selected = contexts[:self.max_contexts]
+        extracted = self.decomposer.decompose(selected)
+        claims = extracted[:self.max_claims]
+        from collections import Counter
+        # A sentence that yields no atomic claim must not count as covered.
+        covered = Counter(c.source_context for c in claims)
+        report.checked_contexts = sum((Counter(ctx.text for ctx in selected) & covered).values())
+        report.skipped_claims = len(extracted) - len(claims)
         if not claims:
+            report.evidence_insufficient = True
             report.summary = "No atomic claims decomposed from citation contexts"
             return report
 

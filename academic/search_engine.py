@@ -8,6 +8,7 @@ import json
 import os
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
+from .identity import paper_key
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 
@@ -761,29 +762,18 @@ class AcademicSearchEngine:
         return filled
 
     def _deduplicate(self, papers: List[PaperCandidate]) -> List[PaperCandidate]:
-        """Deduplication: exact DOI match + title similarity dedup"""
-        seen_dois = set()
-        seen_titles = set()
-        result = []
-
+        """Merge only identical DOI or complete fallback keys."""
+        unique = {}
         for paper in papers:
-            if paper.doi and paper.doi in seen_dois:
-                existing = next((p for p in result if p.doi == paper.doi), None)
-                if existing and paper.citation_count > existing.citation_count:
-                    existing.citation_count = paper.citation_count
-                    existing.source = f"{existing.source}+{paper.source}"
+            key = paper_key(paper)
+            if key not in unique:
+                unique[key] = paper
                 continue
-
-            title_key = paper.title.lower()[:30].strip()
-            if title_key in seen_titles:
-                continue
-
-            if paper.doi:
-                seen_dois.add(paper.doi)
-            seen_titles.add(title_key)
-            result.append(paper)
-
-        return result
+            old = unique[key]
+            old.citation_count = max(old.citation_count, paper.citation_count)
+            if not old.abstract:
+                old.abstract = paper.abstract
+        return list(unique.values())
 
     def _apply_four_sieves(
         self,

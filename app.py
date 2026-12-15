@@ -7,6 +7,7 @@ v2.4: Market mode + candidate campaign + vote election + patch correction
 v2.2: Screenwriter dept adds narrative architect + DP switch motivation + storyboard tabularization + browser notifications
 v2.1: Spatial positioning restructure: from coordinate anchor to object positioning + frame position dual-layer structure
 """
+import re
 import streamlit as st
 import streamlit.components.v1 as st_components
 import json
@@ -17,7 +18,6 @@ import tempfile
 from datetime import datetime
 
 
-from requirement.fact_checker import FactChecker
 
 # v0.12.12: Streamlit Cloud reruns do NOT restart the Python process --
 # after a git push the files on disk are new, but `import
@@ -28,7 +28,7 @@ from requirement.fact_checker import FactChecker
 # by version mismatch and reload it in-place (capability probes miss minor bumps: v0.12.12 already has the probe function yet still predates v0.12.13+); if the disk file itself is old
 # too, CV_MODULE_STALE stays True and a banner tells the user to Redeploy.
 import importlib as _importlib
-_CV_EXPECTED_BUILD = "v0.12.18"  # bump together with VERIFIER_BUILD / marker
+_CV_EXPECTED_BUILD = "v0.14.0"  # bump together with VERIFIER_BUILD / marker
 try:
     import requirement.citation_verifier as _cv_mod
     if getattr(_cv_mod, "VERIFIER_BUILD", "") != _CV_EXPECTED_BUILD:
@@ -1297,6 +1297,7 @@ def _cv_report_from_dict(d):
                     ref_title=n.get("ref_title", ""), ref_doi=n.get("ref_doi", ""),
                     label=n.get("label", "neutral"), confidence=n.get("confidence", 0.0),
                     explanation=n.get("explanation", ""), evidence=n.get("evidence", "abstract"),
+                    nli_error=n.get("nli_error", False), related=n.get("related"),
                 )
                 for n in cv.get("nli_results", []) or []
             ]
@@ -1314,6 +1315,8 @@ def _cv_report_from_dict(d):
             partially_verified=d.get("partially_verified", 0),
             contradicted=d.get("contradicted", 0),
             unverified=d.get("unverified", 0),
+            checked_contexts=d.get("checked_contexts", 0),
+            skipped_claims=d.get("skipped_claims", 0),
             insufficient_evidence=d.get("insufficient_evidence", 0),
             needs_fulltext=d.get("needs_fulltext", 0),
             overall_confidence=d.get("overall_confidence", 0.0),
@@ -3718,16 +3721,29 @@ def _render_smart_reroll(is_zh, is_academic=False):
         if selected_depts:
             if st.button("🚀 " + ("执行回炉" if is_zh else "Execute Re-roll"), type="primary", use_container_width=True, key="exec_reroll_btn"):
                 with st.spinner("🔄 " + ("正在回炉..." if is_zh else "Re-rolling...")):
-                    reroll_result = smart_reroll(
-                        selected_depts=selected_depts,
+                    reroll_result = run_smart_reroll(
+                        selected_departments=selected_depts,
+                        dept_order=[key for key, _ in available_depts],
+                        all_dept_results=st.session_state.dept_results,
+                        user_script=st.session_state.script,
+                        positive_prompt=st.session_state.positive_prompt,
+                        negative_prompt=st.session_state.negative_prompt,
+                        character_refs=st.session_state.character_refs,
+                        cross_debate_pairs=_cfg.get("p2_cross_debates", CROSS_DEBATES),
+                        existing_cross_results=st.session_state.cross_results,
                         revision_feedback=revision_feedback,
                         api_url=st.session_state.api_url,
                         api_key=st.session_state.api_key,
                         model=st.session_state.model_name,
                         lang=st.session_state.lang,
                     )
-                    if reroll_result:
-                        st.session_state.dept_results = reroll_result.get("dept_results", st.session_state.dept_results)
+                    if reroll_result["final_output"].get("error") or any(
+                        r["status"] == "error" for r in reroll_result["reroll_log"]
+                    ):
+                        st.error("部分任务执行失败，保留原结果" if is_zh else "Re-roll failed. Keeping previous output.")
+                    else:
+                        st.session_state.cross_results = reroll_result["updated_cross_results"]
+                        st.session_state.dept_results = reroll_result["updated_dept_results"]
                         st.session_state.final_output = reroll_result.get("final_output", st.session_state.final_output)
                         st.session_state.smart_reroll_impact = None
                         st.success("✅ " + ("智能回炉完成！请查看「最终产出」Tab" if is_zh else "Smart re-roll complete! Check Output tab"))
@@ -3852,7 +3868,7 @@ def render_proofread_tab():
                     st.caption("📄 本次校验对象：修正版报告（可点「开始事实校验」上方的重新校验回到原版）"
                                if is_zh else
                                "📄 Verified text: the REVISED report (use the main Re-run button for the original)")
-                st.success(f"Verification complete | Overall confidence: {_fc_result.overall_confidence:.0%}{_fc_vtag}")
+                st.caption(f"Citation evidence review {_fc_vtag}")
                 st.write(_fc_result.summary)
 
                 # Consensus Meter - standalone module consensus_meter.py (isolated: failures never affect the metric cards)
@@ -5311,7 +5327,7 @@ def render_requirement_tab():
                         ai_msg = ""
                         if understanding:
                             ai_msg = "📋 " + ("当前理解" if is_zh else "Current understanding") + ":\n" + understanding + "\n\n---\n"
-                        ai_msg += f"**{("追问" if is_zh else "Follow-up")}:** {next_q}"
+                        ai_msg += f"**{('追问' if is_zh else 'Follow-up')}:** {next_q}"
                         st.session_state.req_interview_history.append({"role": "assistant", "content": ai_msg})
                     
                     # Save requirement doc (if interview complete)

@@ -34,6 +34,7 @@ class QualityController:
         self.llm_call_fn = llm_call_fn
         self.domain_config = domain_config
         self.output_dir = output_dir
+        self.pending_review = []
         self.dedup_registry = {"seen": [], "excluded": []}
 
     def hard_filter(self, papers: list) -> Tuple[list, list]:
@@ -93,12 +94,12 @@ class QualityController:
         if not papers:
             return [], []
 
+        self.pending_review = []
         classify_prompt = self.domain_config.get("llm_classify_prompt", "")
         domain_def = self.domain_config.get("domain_definition", "")
 
         if not classify_prompt:
-            # Skip LLM classification when no prompt template is available
-            return papers, []
+            raise ValueError("Missing llm_classify_prompt for QC")
 
         approved = []
         rejected = []
@@ -119,28 +120,26 @@ class QualityController:
 
             try:
                 response = self.llm_call_fn(system_msg, user_msg, temperature=0.1)
-            except Exception as e:
-                # On LLM call failure, conservatively approve
-                approved.extend(batch)
-                continue
-
-            if not response:
-                approved.extend(batch)
-                continue
-
-            # Parse LLM response, extract classification result for each paper
-            for j, p in enumerate(batch):
-                # Find the judgment for this paper
-                pattern = rf"论文{j+1}.*?[:：]\s*(否|no|不|不相关|不属于)"  # Matches Chinese/English rejection tokens in LLM output
-                if re.search(pattern, response.lower()):
+            except Exception:
+                response = ""
+            judgments = {}
+            for line in (response or "").splitlines():
+                found = re.match(r"^\s*(?:[-*]+\s*)?(?:paper|论文)\s*(\d+)\s*[:：]\s*"
+                                 r"(yes\b|no\b|是|否|不相关|不属于|相关)(?=$|[\s,，。:：.\-—])",
+                                 line, re.I)
+                if found:
+                    judgments.setdefault(int(found[1]), []).append(found[2].lower())
+            for number, p in enumerate(batch, 1):
+                decisions = judgments.get(number, [])
+                if len(decisions) != 1:
+                    self.pending_review.append({"doi": p.doi, "title": p.title,
+                                                "reason": "missing or duplicate decision"})
+                elif decisions[0] in {"yes", "是", "相关"}:
+                    approved.append(p)
+                else:
                     rejected.append(p)
                     self.dedup_registry["excluded"].append({
-                        "title": p.title,
-                        "doi": p.doi,
-                        "reason": "llm_classify: not in target domain",
-                    })
-                else:
-                    approved.append(p)
+                        "title": p.title, "doi": p.doi, "reason": "llm_classify: no"})
 
         return approved, rejected
 
@@ -335,6 +334,7 @@ Classification:"""
         # Step 2: llm_classify
         papers, excluded_llm = self.llm_classify(papers)
         stats["llm_classify_rejected"] = len(excluded_llm)
+        stats["pending_review"] = self.pending_review
 
         # Step 3: tag_layer
         papers = self.tag_layer(papers)
@@ -358,6 +358,8 @@ Classification:"""
         # Save QC statistics log
         self._save_qc_log(stats, excluded_hard, excluded_llm)
 
+        if self.pending_review and not papers:
+            raise RuntimeError("No confirmed papers. Review qc_audit_log.json before continuing.")
         return papers, excluded_ids, stats
 
     def _save_qc_log(self, stats, excluded_hard, excluded_llm):

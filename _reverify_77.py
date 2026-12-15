@@ -1,16 +1,5 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""只重跑 Phase 7.7（原子校验 + 全文升级 + 引用错位标注），不重跑整个 pipeline。
-
-与 _atomic_verify_and_fix 的区别：
-- search_fn=None：跳过 title-search（上次已 resolve 过，避免 S2/arXiv rate-limit 重试拖 15 分钟）
-- 复用缓存论文 papers_data（不重新解析 bibliography）
-- 用新的 _build_correction_note 把「引用错位」写进报告 note
-
-用法:
-    python _reverify_77.py [run_dir]
-"""
-import sys, os, json, shutil, time
+"""Recheck the original draft using the same evidence and output policy as v2."""
+import sys, os, json, time
 
 _script_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _script_dir)
@@ -59,91 +48,26 @@ def main():
 
     print(f"[reverify77] run_dir = {run_dir}")
     v1.OUTPUT_DIR = run_dir
-    v1.OUTPUT_LANG = "zh"
+    from requirement.citation_verifier import set_progress_hook
+    config = v2._load_json_file(run_dir, "v2_run_config.json") or {}
+    v1.OUTPUT_LANG = config.get("lang", "zh")
+    v1.TOPIC = config.get("topic", "")
     _write_progress("starting")
-
-    # 1. 备份现有 citation_verification.json
-    cv_path = os.path.join(run_dir, "citation_verification.json")
-    if os.path.exists(cv_path):
-        bak = cv_path + f".bak_{time.strftime('%H%M%S')}"
-        shutil.copy2(cv_path, bak)
-        print(f"[reverify77] 已备份 → {os.path.basename(bak)}")
-        with open(cv_path, encoding="utf-8") as f:
-            old = json.load(f)
-        print(f"[reverify77] 旧: conf={old.get('overall_confidence')} "
-              f"verified={old.get('verified')} partial={old.get('partially_verified')} "
-              f"needs_ft={old.get('needs_fulltext')} insuff={old.get('insufficient_evidence')}")
-
-    # 2. 加载缓存论文
-    papers = v2._load_papers(run_dir)
-    if papers is None:
-        print("[ERROR] 加载 phase3.5_qc_papers.json 失败")
+    try:
+        papers = v2._report_papers(run_dir)
+        if not papers:
+            raise ValueError("Missing cached papers")
+        with open(os.path.join(run_dir, "final_report.md"), encoding="utf-8") as f:
+            report = f.read()
+        set_progress_hook(_write_progress)
+        v2._archive_review(run_dir)
+        v2._publish_review(v1.check_seed_citations(report, papers), papers)
+    except Exception as exc:
+        _write_progress("error")
+        print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
-    papers_data = [p.to_dict() for p in papers]
-    print(f"[reverify77] papers = {len(papers)}")
-
-    # 3. 读报告
-    report_path = os.path.join(run_dir, "final_report_validated.md")
-    if not os.path.exists(report_path):
-        report_path = os.path.join(run_dir, "final_report.md")
-    with open(report_path, encoding="utf-8") as f:
-        report_text = f.read()
-    print(f"[reverify77] report = {os.path.basename(report_path)} ({len(report_text)} chars)")
-
-    # 4. 构造 verifier（search_fn=None → 跳过 title-search，避免 rate-limit 重试）
-    from requirement.citation_verifier import CitationVerifier, set_progress_hook
-    verifier = CitationVerifier(
-        llm_call_fn=v2._verify_llm_raises,
-        search_fn=None,  # 上次已 resolve；这里只做 DOI-exact 补漏
-        language="zh",
-        max_claims=20,
-        max_contexts=15,
-    )
-    set_progress_hook(_write_progress)
-
-    # 5. verify（含全文升级）
-    t0 = time.time()
-    _write_progress("verify")
-    cv = verifier.verify(report_text, papers_data=papers_data)
-    dt = time.time() - t0
-    print(f"[reverify77] verify 完成 {dt:.1f}s")
-    print(f"[reverify77] {cv.summary}")
-
-    # 6. 保存 citation_verification.json
-    v1.save_json(cv.to_dict(), "citation_verification.json")
-
-    # 7. 生成 note 并写回报告（替换旧 note）
-    note = v2._build_correction_note(cv, "zh")
-    marker = "## 原子校验与修正建议"
-    if marker in report_text:
-        body = report_text.split(marker)[0].rstrip()
-    else:
-        body = report_text.rstrip()
-    new_report = body + "\n\n" + note + "\n"
-    if new_report != report_text:
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(new_report)
-        print(f"[reverify77] 已更新报告 note → {os.path.basename(report_path)}")
-
-    # 8. 汇总
-    print(f"[reverify77] 新: conf={cv.overall_confidence} "
-          f"verified={cv.verified} partial={cv.partially_verified} "
-          f"contra={cv.contradicted} needs_ft={cv.needs_fulltext} "
-          f"insuff={cv.insufficient_evidence}")
-    # 打印引用错位标注
-    mm = []
-    for c in cv.claim_verifications:
-        if c.status in ("contradicted", "unverified") and any(
-            getattr(n, "evidence", "") == "fulltext" and getattr(n, "label", "") == "neutral"
-            for n in (c.nli_results or [])
-        ):
-            mm.append(c.claim.text)
-    if mm:
-        print(f"[reverify77] 引用错位标注 {len(mm)} 条:")
-        for t in mm:
-            print(f"    - {t[:60]}")
-    else:
-        print("[reverify77] 无引用错位标注（全文 neutral 未出现）")
+    finally:
+        set_progress_hook(None)
     _write_progress("done", 1, 1)
     return 0
 

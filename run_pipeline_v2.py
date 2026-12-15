@@ -148,8 +148,8 @@ def _debate_department_v2(dept_key, dept_name, debaters, papers_summary,
         if round_num > 1:
             log("Phase5-v2", f"  --- {round_label} ---")
 
-        parse_ok = 0
-        parse_total = 0
+        # Every role sees the same immutable snapshot for this round.
+        previous = {a["role"]: a["latest"] for a in arguments}
 
         for debater in debater_list:
             # 构建上下文(R2+ 含历史论点)
@@ -158,7 +158,7 @@ def _debate_department_v2(dept_key, dept_name, debaters, papers_summary,
                 prev_args = []
                 for a in arguments:
                     tag = f"辩手「{a['debater']}」" if a['role'] != debater['key'] else f"你（上一轮）"
-                    prev_args.append(f"{tag}: {a['argument'][:800]}")
+                    prev_args.append(f"{tag}: {previous[a['role']][-1600:]}")
                 prev_context = f"""
 
 【前{round_num-1}轮辩论摘要】
@@ -199,9 +199,8 @@ def _debate_department_v2(dept_key, dept_name, debaters, papers_summary,
             response = llm_call(system_prompt, user_msg,
                               temperature=V2_CONFIG["llm_debate_temp"])
 
-            parse_total += 1
-            if response and len(response.strip()) > 50:
-                parse_ok += 1
+            if not response or not response.strip():
+                raise RuntimeError(f"{dept_key}: missing response from {debater['key']}")
 
             # 记录参数到 tracker
             tracker.record_debater_stance(
@@ -214,12 +213,14 @@ def _debate_department_v2(dept_key, dept_name, debaters, papers_summary,
             # 存/追加参数到 arguments 列表(供共识整合用)
             existing = [a for a in arguments if a["role"] == debater["key"]]
             if existing and round_num > 1:
+                existing[0]["latest"] = response
                 existing[0]["argument"] += f"\n\n--- {round_label} ---\n{response}"
             else:
                 arguments.append({
                     "debater": debater["name"],
                     "role": debater["key"],
                     "argument": response,
+                    "latest": response,
                 })
 
         # ============ R1 后: 论点抽取 + 回放表态记录 ============
@@ -249,7 +250,9 @@ def _debate_department_v2(dept_key, dept_name, debaters, papers_summary,
                 log("Phase5-v2", f"  回放 {len(arguments)} 条 R1 表态")
 
         # ============ 本轮完成: 计算 CV + 影子判定 ============
-        fail_rate = 1.0 - (parse_ok / parse_total) if parse_total > 0 else 0.0
+        expected = len(debater_list) * len(tracker.arg_ids)
+        parsed = sum(len(scores) for scores in tracker.current_round_stances.values())
+        fail_rate = 1 - parsed / expected if expected else 1.0
         summary = tracker.finish_round(round_num, fail_rate=fail_rate)
 
         log("Phase5-v2",
@@ -278,7 +281,7 @@ def _debate_department_v2(dept_key, dept_name, debaters, papers_summary,
     if len(arguments) > 1:
         consensus_prompt = f"""你是{dept_name}的共识整合专家。以下是该部门各辩手经过多轮辩论后的观点：
 
-{json.dumps([{'name': a['debater'], 'argument': a['argument'][:2000]} for a in arguments], ensure_ascii=False, indent=2)}
+{json.dumps([{'name': a['debater'], 'argument': a['latest'][-3000:]} for a in arguments], ensure_ascii=False, indent=2)}
 
 v2 量化摘要:
 {tracker_summary}
@@ -295,7 +298,9 @@ v2 量化摘要:
                            lang_msg("请整合以上观点", "Please integrate the above viewpoints"),
                            temperature=V2_CONFIG["llm_consensus_temp"])
     else:
-        consensus = arguments[0]["argument"] if arguments else ""
+        consensus = arguments[0]["latest"] if arguments else ""
+    if not consensus.strip():
+        raise RuntimeError(f"{dept_key}: no department conclusion")
 
     return {
         "department": dept_name,
@@ -307,21 +312,14 @@ v2 量化摘要:
 
 
 def _inject_fulltext_to_papers(papers, fulltext_cache, max_chars=1500):
-    """把全文要点注入 papers 的 abstract（扩展摘要），让辩论/报告用全文而非纯摘要。
-
-    返回注入的论文数。幂等：abstract 已含「【全文要点】」的跳过，不重复注入。
-    """
-    n = 0
+    """Attach source text separately so the original abstract stays intact."""
+    count = 0
     for p in papers:
-        doi = (getattr(p, "doi", "") or "").strip()
-        ft = (fulltext_cache or {}).get(doi)
-        if ft and len(ft) >= 300:
-            ab = getattr(p, "abstract", "") or ""
-            if "【全文要点】" in ab:
-                continue
-            p.abstract = (ab + "\n\n【全文要点】" + ft[:max_chars]).strip()
-            n += 1
-    return n
+        ft = (fulltext_cache or {}).get((p.doi or "").strip())
+        if ft and len(ft) >= 300 and getattr(p,"fulltext",None) != ft:
+            p.fulltext = ft
+            count += 1
+    return count
 
 
 def phase5_debate_v2(config, papers, preprints, output_dir, dept_slice=None,
@@ -386,7 +384,7 @@ def phase5_debate_v2(config, papers, preprints, output_dir, dept_slice=None,
             prev_consensus.append(f"[{dept_name}] {str(output['consensus'])[:400]}")
         # 部门输出落盘(原子) + 更新状态
         _atomic_write_json(output_dir, f"phase5_dept_{dept_key}.json", output)
-        state["phase5_depts_completed"] = list(dept_outputs.keys())
+        state["phase5_depts_completed"] = list(dict.fromkeys([*state.get("phase5_depts_completed", []), *dept_outputs]))
         state["current_phase"] = "5"
         state["current_dept"] = dept_key
         _save_state(output_dir, state)
@@ -445,6 +443,7 @@ def _run_phases_0_to_4(skip_requirement=False):
         # Phase 3
         config = v1.phase3_config(structured, discussion)
 
+    v1.save_json(config, "phase3_recommended_config.json")
     # Phase 4
     papers, preprints, relevance_log = v1.phase4_search_v6(domain_config)
 
@@ -728,77 +727,23 @@ def _verify_llm_raises(system_prompt, user_prompt):
         raise RuntimeError(f"LLM call failed: {str(e)[:160]}")
 
 
-def _atomic_verify_and_fix(report_text, papers=None, max_rounds=2):
-    """Phase 7.7: 原子事实校验（引用锚定 NLI）→ 修正 → 再校验 循环。
-
-    把报告的原子事实论断逐条对引用摘要做 NLI，产出 verified/partially/
-    contradicted/unverified 计数；对 contradicted/unverified 论断做定向修正后
-    重跑，最多 max_rounds 轮。逐条明细写入 citation_verification.json。
-    """
-    log = v1.log
-    try:
-        from requirement.citation_verifier import CitationVerifier
-    except Exception as e:
-        log("Phase7.7", f"CitationVerifier unavailable: {e}")
-        return report_text
-
-    # search_fn：AcademicSearchEngine 拉摘要（app.py 原流程的关键，缺失→标题级→0%）
-    def _search_fn(query, max_results=5):
-        try:
-            from academic.search_engine import AcademicSearchEngine
-            engine = AcademicSearchEngine(quality_levels=["S", "A", "B"], min_results=max_results)
-            result = engine.search(query, max_results_per_source=max(20, max_results * 4))
-            ps = result["papers"] + result.get("preprints", [])[:3]
-            return [{"title": p.title, "doi": p.doi, "abstract": p.abstract} for p in ps[:max_results]]
-        except Exception:
-            return []
-
-    # papers_data：管线缓存的论文（title/doi 供匹配，abstract 供 NLI）
-    papers_data = []
-    for p in (papers or []):
-        if hasattr(p, "to_dict"):
-            papers_data.append(p.to_dict())
-        elif isinstance(p, dict):
-            papers_data.append(p)
-
-    verifier = CitationVerifier(
-        llm_call_fn=_verify_llm_raises,
-        search_fn=_search_fn,
-        language=v1.OUTPUT_LANG,
-        max_claims=20,
-        max_contexts=15,
-    )
-
-    current = report_text
-    last_cv = None
-    for rnd in range(1, max_rounds + 1):
-        try:
-            cv = verifier.verify(current, papers_data=papers_data if papers_data else None)
-        except Exception as e:
-            log("Phase7.7", f"round {rnd} verify error: {e}")
-            break
-        last_cv = cv
-        log("Phase7.7", f"round {rnd}: {cv.summary}")
-
-        failed = [c for c in cv.claim_verifications
-                  if c.status in ("contradicted", "unverified")]
-        if not failed:
-            log("Phase7.7", "no contradicted/unverified claims — done")
-            break
-
-        # 修正：追加"原子校验与修正建议"说明（长报告无法整体重写；标题级/
-        # 全文本缺失的 unverified 也无法靠改写修复，只能标注需人工核实）。
-        note = _build_correction_note(cv, v1.OUTPUT_LANG)
-        if note and "## 原子校验与修正建议" not in current:
-            current = current.rstrip() + "\n\n" + note + "\n"
-            log("Phase7.7", f"round {rnd} appended correction note — re-verify next round")
-        else:
-            log("Phase7.7", f"round {rnd} note already present / no fixable — stop")
-            break
-
-    if last_cv is not None:
-        v1.save_json(last_cv.to_dict(), "citation_verification.json")
-    return current
+def _atomic_verify_and_fix(report_text, papers=None, max_rounds=1):
+    """Single verification pass. Appending an audit note is not a correction."""
+    from requirement.citation_verifier import CitationVerifier
+    data = []
+    for paper in papers or []:
+        item = paper.to_dict() if hasattr(paper, "to_dict") else dict(paper)
+        if getattr(paper, "fulltext", None):
+            item["fulltext"] = paper.fulltext
+        data.append(item)
+    verifier = CitationVerifier(llm_call_fn=_verify_llm_raises, language=v1.OUTPUT_LANG,
+                                max_claims=20, max_contexts=15)
+    cv = verifier.verify(report_text, papers_data=data or None)
+    v1.log("Phase7.7", cv.summary)
+    _atomic_write_json(v1.OUTPUT_DIR, "citation_verification.json", cv.to_dict())
+    if not cv.total_claims or cv.nli_llm_failures:
+        raise RuntimeError(f"Incomplete verification: {cv.summary}")
+    return report_text.rstrip() + "\n\n" + _build_correction_note(cv, v1.OUTPUT_LANG) + "\n"
 
 
 def _build_correction_note(cv, lang):
@@ -863,13 +808,27 @@ def _build_correction_note(cv, lang):
 
 def _run_phases_6_to_7(config, papers, preprints, dept_outputs, relevance_log,
                        fulltext_cache=None):
-    """执行 Phase 6 ~ Phase 7(全部 v1)"""
-    log = v1.log
+    """Generate a fresh report without inheriting any previous verdict."""
 
+    _archive_review(v1.OUTPUT_DIR)
+    return _generate_and_review(config, papers, preprints, dept_outputs, relevance_log, fulltext_cache)
+
+
+def _archive_review(output_dir):
+    # A failed re-run must not expose the previous run as a current result.
+    for filename in ("citation_verification.json", "final_report_validated.md", "final_report_validated.docx",
+                     "final_report_review.md", "final_report_review.docx"):
+        old_path = os.path.join(output_dir, filename)
+        if os.path.isfile(old_path):
+            os.replace(old_path, old_path + ".bak_" + str(time.time_ns()))
+
+
+def _generate_and_review(config, papers, preprints, dept_outputs, relevance_log, fulltext_cache):
+    log = v1.log
     # Phase 6: 交叉辩论
     cross_results = v1.phase6_cross_debate(config, dept_outputs)
 
-    # Phase 6.5+: 报告生成前把全文注入 abstract（幂等，Phase 5b 已注入的跳过）
+    # Phase 6.5+: 报告生成前补充独立的全文字段，保留原始摘要
     _n_fulltext = _inject_fulltext_to_papers(papers, fulltext_cache)
     log("Phase7", f"报告生成前注入全文: {_n_fulltext}/{len(papers)} 篇")
 
@@ -877,6 +836,7 @@ def _run_phases_6_to_7(config, papers, preprints, dept_outputs, relevance_log,
     prog_output = v1.generate_programming_output(papers)
     tut_output = v1.generate_tutorial_output(papers)
 
+    _atomic_write_json(v1.OUTPUT_DIR, "report_papers.json", [p.to_dict() for p in papers])
     # Phase 7: 综述报告
     report = v1.phase7_final_report(
         papers, preprints, dept_outputs, cross_results,
@@ -895,23 +855,23 @@ def _run_phases_6_to_7(config, papers, preprints, dept_outputs, relevance_log,
     except Exception as _diag_err:
         log("Phase7", f"收敛诊断生成失败: {_diag_err}")
 
-    # Phase 7.5: 引用验证
-    log("Phase7.5", "Citation validation...")
-    from quality_controller import QualityController
-    qc_val = QualityController(llm_call_fn=v1.llm_call,
-                               domain_config=None,
-                               output_dir=v1.OUTPUT_DIR)
-    csv_path = os.path.join(v1.OUTPUT_DIR, "papers_metadata.csv")
-    if os.path.exists(csv_path):
-        report = qc_val.validate_citations(report, csv_path)
-    # Phase 7.6: 种子论文引用存在性检查（D层，）
-    report = v1.check_seed_citations(report, papers)
+    return _publish_review(v1.check_seed_citations(report, papers), papers)
 
-    # Phase 7.7: 原子事实校验（引用锚定 NLI）→ 修正 → 再校验
+
+def _publish_review(report, papers):
+    log = v1.log
     report = _atomic_verify_and_fix(report, papers)
-
-    v1.save_text(report, "final_report_validated.md")
-    log("Phase7.5", "Citation validation + atomic verification complete")
+    ledger = _load_json_file(v1.OUTPUT_DIR, "citation_verification.json")
+    complete = (ledger["checked_contexts"] == ledger["total_citations"] and
+                not ledger["skipped_claims"] and ledger["verified"] == ledger["total_claims"])
+    stem = "final_report_validated" if complete else "final_report_review"
+    v1.save_text(report, stem + ".md")
+    try:
+        from docx_exporter import markdown_to_docx
+        markdown_to_docx(report, os.path.join(v1.OUTPUT_DIR, stem + ".docx"), title=v1.TOPIC)
+    except Exception as exc:
+        log("Phase7", f"Word export failed: {exc}")
+    log("Phase7.5", f"Report written: {stem}.md")
 
     return report
 
@@ -920,20 +880,20 @@ def rerun_phases_67(output_dir, import_fulltext=True):
     """只重跑 Phase 6-7（交叉辩论+报告+校验），复用已完成的辩论产出。
 
     import_fulltext=True 时，扫描项目根目录 fulltext_papers/ 里的 PDF，提取 DOI，
-    标记对应论文 weight=core（强制进报告），并重新获取全文进缓存——
+    标记对应论文 weight=core（优先供报告审阅），并重新获取全文进缓存——
     即「以已导入论文为基础重跑报告」的正式入口（整合原 _rerun_67.py / _test_imported.py）。
     """
     import glob as _glob
 
     v1.OUTPUT_DIR = output_dir
-    v1.OUTPUT_LANG = "zh"
+    v1.OUTPUT_LANG = (_load_json_file(output_dir, "v2_run_config.json") or {}).get("lang", v1.OUTPUT_LANG)
     log = v1.log
 
     config = _load_config(output_dir)
     # v0.13: --skip-requirement 的管线 config 在 run_output/ 目录（不是 output_dir）
     if config is None:
         config = _load_chat_config()
-    papers = _load_papers(output_dir)
+    papers = _report_papers(output_dir)
     preprints = _load_preprints(output_dir)
     if config is None or papers is None:
         log("Rerun67", f"失败: 缺少 config / papers in {output_dir}")
@@ -1055,6 +1015,11 @@ def _load_papers(output_dir):
     return _reconstruct_papers(data)
 
 
+def _report_papers(output_dir):
+    data = _load_json_file(output_dir, "report_papers.json")
+    return _reconstruct_papers(data) if isinstance(data, list) else _load_papers(output_dir)
+
+
 def _load_preprints(output_dir):
     data = _load_json_file(output_dir, "phase4_search_results.json")
     if not isinstance(data, dict):
@@ -1067,7 +1032,7 @@ def _run_single_dept(dept_key, config, papers, preprints, output_dir):
     dept_info = config.get("departments", {}).get(dept_key, {})
     if not dept_info:
         v1.log("ERROR", f"部门 {dept_key} 不在 config 的 departments 中")
-        return {}
+        raise ValueError(f"Unknown department: {dept_key}")
     dept_name = dept_info.get("en_name" if v1.OUTPUT_LANG == "en" else "zh_name", dept_key)
     debaters = dept_info.get("debaters", {})
     dept_papers = _filter_papers_for_dept(dept_key, papers, top_n=40)
@@ -1120,17 +1085,32 @@ def main():
     else:
         output_dir = os.path.join(_script_dir, "v2_run_output",
                                   f"{date_str}_{topic_tag}")
-    os.makedirs(output_dir, exist_ok=True)
+    if not args.output_dir and not (args.resume or args.rerun_67):
+        try:
+            os.makedirs(output_dir)
+        except FileExistsError:
+            # Never combine a new run with today's checkpoints.
+            import tempfile
+            output_dir = tempfile.mkdtemp(prefix=date_str + "_", suffix="_" + topic_tag,
+                                          dir=os.path.dirname(output_dir))
+    else:
+        os.makedirs(output_dir, exist_ok=True)
 
+    prior = _load_json_file(output_dir, "v2_run_config.json")
+    if prior and prior.get("topic") != args.topic:
+        parser.error("Output directory belongs to a different topic")
+    if prior and not (args.resume or args.rerun_67):
+        parser.error("Run already exists. Specify --resume or a new --output-dir.")
     # 配置 v1 模块全局变量
     v1.TOPIC = args.topic
-    v1.OUTPUT_LANG = args.lang
+    v1.OUTPUT_LANG = (prior or {}).get("lang", args.lang)
     v1.OUTPUT_DIR = output_dir
 
     # --rerun-67: 只重跑 Phase 6-7（复用辩论产出 + 导入 fulltext_papers/ 全文），然后退出
     if args.rerun_67:
         v1.log("MAIN-v2", ">>> --rerun-67: 只重跑 Phase 6-7（复用辩论产出 + 导入全文）")
-        rerun_phases_67(output_dir, import_fulltext=True)
+        if rerun_phases_67(output_dir, import_fulltext=True) is None:
+            raise SystemExit(1)
         return
 
     start_time = time.time()
@@ -1143,13 +1123,14 @@ def main():
     v1.log("MAIN-v2", f"Output: {output_dir}")
     v1.log("MAIN-v2", "=" * 50)
 
-    # 保存运行配置
-    v1.save_json({
-        "topic": args.topic,
-        "lang": args.lang,
-        "v2_config": V2_CONFIG,
-        "start_time": datetime.now().isoformat(),
-    }, "v2_run_config.json")
+    # Preserve the original run metadata on resume.
+    if not args.resume:
+        v1.save_json({
+            "topic": args.topic,
+            "lang": args.lang,
+            "v2_config": V2_CONFIG,
+            "start_time": datetime.now().isoformat(),
+        }, "v2_run_config.json")
 
     state = _load_state(output_dir)
 
@@ -1163,7 +1144,7 @@ def main():
             relevance_log = {"domain_config_driven": True, "resumed": True}
             if config is None or papers is None:
                 v1.log("ERROR", "resume 失败: 缺少有效的 phase3_recommended_config.json / phase3.5_qc_papers.json")
-                return
+                raise SystemExit(1)
             v1.log("MAIN-v2", f"Resume: 跳过 Phase 0-4.5+QC, 加载 config + {len(papers)} papers + {len(preprints)} preprints")
         else:
             v1.log("MAIN-v2", ">>> Phase 0-4: v1 管线(调研/结构化/检索/QC)")
@@ -1180,6 +1161,7 @@ def main():
         fulltext_cache = phase4_9_fulltext_fetch(papers, output_dir)
         state["fulltext_cache_size"] = len(fulltext_cache)
         _save_state(output_dir, state)
+        _inject_fulltext_to_papers(papers, fulltext_cache)
 
         # Phase 5: v2 辩论(量化增强)
         v1.log("MAIN-v2", ">>> Phase 5: v2 辩论(StanceTracker + 动态终止)")
@@ -1206,8 +1188,8 @@ def main():
                     fulltext_cache[doi] = ft[:30000]
                     _got += 1
             v1.log("Phase5.5", f"用户导入 {len(imported_dois)} 篇，重新获取全文 {_got} 篇（缓存共 {len(fulltext_cache)}）")
-            # 标记「用户补全文论文」，报告生成时强制引用（复用 is_core_seed 的 weight='core' 机制）
-            imported_set = set(imported_dois)
+            # 标记「用户补全文论文」，报告生成时优先供审阅（复用 is_core_seed 的 weight='core' 机制）
+            imported_set = set(imported_dois).intersection(fulltext_cache)
             _n_mark = 0
             for p in papers:
                 if (getattr(p, "doi", "") or "").strip() in imported_set:
@@ -1216,13 +1198,14 @@ def main():
                     p.quality_detail["weight"] = "core"
                     p.quality_detail["user_fulltext"] = True
                     _n_mark += 1
-            v1.log("Phase5.5", f"已标记 {_n_mark} 篇为用户补全文论文（报告强制引用）")
+            v1.log("Phase5.5", f"已标记 {_n_mark} 篇为用户补全文论文（优先供报告审阅）")
+        state = _load_state(output_dir)
         state["phase5_5_imported"] = len(imported_dois)
         _save_state(output_dir, state)
 
         # 注入全文到 papers，剩余部门辩论用全文（而不是纯摘要）
         _n_inj = _inject_fulltext_to_papers(papers, fulltext_cache)
-        v1.log("Phase5-v2", f"全文注入 abstract: {_n_inj} 篇（剩余部门辩论用）")
+        v1.log("Phase5-v2", f"补充全文: {_n_inj} 篇（剩余部门辩论用）")
 
         # Phase 5b: 剩余部门辩论（用全文 + 前序部门共识联动）
         _prev_consensus = []
@@ -1259,6 +1242,7 @@ def main():
         v1.log("ERROR", f"Pipeline v2 exception: {e}")
         import traceback
         traceback.print_exc()
+        raise SystemExit(1) from e
 
 
 if __name__ == "__main__":

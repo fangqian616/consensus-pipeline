@@ -25,11 +25,13 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Windows UTF-8 output (fix GBK emoji/Chinese crash)
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
 
 # Load .env file (secret management)
 from dotenv import load_dotenv
+from academic.identity import paper_key
 _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 if os.path.exists(_env_path):
     load_dotenv(_env_path)
@@ -242,20 +244,20 @@ def phase4_search():
                  f"filtered={stats['after_filter']}, preprints={stats['preprint_count']}")
 
             for p in papers:
-                title_key = p.title[:30].lower()
+                title_key = paper_key(p)
                 if title_key not in seen_titles:
                     seen_titles.add(title_key)
                     all_papers.append(p)
 
             # U 论文(无百分位期刊): 合并进主列表, graded=False 由下游识别
             for p in result.get("ungraded", []):
-                title_key = p.title[:30].lower()
+                title_key = paper_key(p)
                 if title_key not in seen_titles:
                     seen_titles.add(title_key)
                     all_papers.append(p)
 
             for p in preprints:
-                title_key = p.title[:30].lower()
+                title_key = paper_key(p)
                 if title_key not in seen_titles:
                     seen_titles.add(title_key)
                     all_preprints.append(p)
@@ -348,20 +350,20 @@ def phase4_search_v6(domain_config=None):
                  f"filtered={stats['after_filter']}, preprints={stats['preprint_count']}")
 
             for p in papers:
-                title_key = p.title[:30].lower()
+                title_key = paper_key(p)
                 if title_key not in seen_titles:
                     seen_titles.add(title_key)
                     all_papers.append(p)
 
             # U 论文(无百分位期刊): 合并进主列表, graded=False 由下游识别
             for p in result.get("ungraded", []):
-                title_key = p.title[:30].lower()
+                title_key = paper_key(p)
                 if title_key not in seen_titles:
                     seen_titles.add(title_key)
                     all_papers.append(p)
 
             for p in preprints:
-                title_key = p.title[:30].lower()
+                title_key = paper_key(p)
                 if title_key not in seen_titles:
                     seen_titles.add(title_key)
                     all_preprints.append(p)
@@ -489,6 +491,8 @@ def _build_papers_summary(papers, max_abstract=300):
         if len(p.authors) > 3:
             authors += " et al."
         abstract_text = (p.abstract or 'N/A')[:max_abstract]
+        if getattr(p, "fulltext", ""):
+            abstract_text += "\n    正文节选: " + p.fulltext[:300]
         seed_mark = ""
         if _is_core_seed(p):
             seed_mark = " ⭐【用户指定种子论文】"
@@ -1217,10 +1221,10 @@ def supplement_search(domain_config, dedup_registry, round_num):
     # Build set of seen paper titles for exclusion
     seen_titles = set()
     for entry in dedup_registry.get("seen", []):
-        title = entry.get("title", "")[:30].lower() if isinstance(entry, dict) else str(entry)[:30].lower()
+        title = paper_key(entry if isinstance(entry, dict) else {"title": str(entry)})
         seen_titles.add(title)
     for entry in dedup_registry.get("excluded", []):
-        title = entry.get("title", "")[:30].lower() if isinstance(entry, dict) else str(entry)[:30].lower()
+        title = paper_key(entry if isinstance(entry, dict) else {"title": str(entry)})
         seen_titles.add(title)
 
     # Execute search
@@ -1240,7 +1244,7 @@ def supplement_search(domain_config, dedup_registry, round_num):
         # Exclude seen papers
         filtered = []
         for p in new_papers:
-            title_key = p.title[:30].lower()
+            title_key = paper_key(p)
             if title_key not in seen_titles:
                 filtered.append(p)
 
@@ -1601,7 +1605,7 @@ def main():
         # Phase 7.6: 种子论文引用存在性检查（D层，）
         report = check_seed_citations(report, papers)
         # Save validated report
-        save_text(report, "final_report_validated.md")
+        save_text(report, "final_report_csv_checked.md")
         log("Phase7.5", "Citation validation complete")
 
         # Self-evaluation
@@ -1620,6 +1624,7 @@ def main():
         log("ERROR", f"Pipeline exception: {e}")
         import traceback
         traceback.print_exc()
+        raise SystemExit(1) from e
 
 
 if __name__ == "__main__":

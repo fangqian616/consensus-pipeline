@@ -43,7 +43,7 @@ N_PLATEAU = 2      # 连续 N 轮满足即判僵局（3轮制下N=2是上限）
 FLAT_UP_RATIO_TH = 0.75
 MAX_PARSE_FAIL_RATE = 0.20  # 解析失败率门：最新轮失败率 ≥ 此值时，CV 信号不可信，跳过一切判定
 # v0.13.2: Kendall's W 联合收敛阈值（替代 α 作为交叉验证）。W 抗「打分高位压缩」，
-# 与 CV 互补（CV 看离散度，W 看排序一致）。W 缺失(None)时退化为只看 CV。
+# 与 CV 互补（CV 看离散度，W 看排序一致）。W 缺失时不判收敛。
 W_THRESHOLD = 0.5   # W > 0.5 判「偏强一致」→ 与 CV<ε1 联合判收敛
 W_STRONG = 0.7      # W > 0.7 判「强一致」→ 仅报告分档标注，不参与判定
 
@@ -552,8 +552,7 @@ def kendall_w(stance_by_debater: dict, arg_ids: list) -> Optional[float]:
             T += t ** 3 - t
     denom = K ** 2 * (N ** 3 - N) - K * T
     if denom <= 0:
-        all_same = len({v for row in matrix for v in row}) == 1
-        return 1.0 if all_same else None
+        return None  # No rank information when all scores are tied.
     return max(0.0, min(1.0, 12 * S / denom))
 
 
@@ -647,6 +646,8 @@ def check_termination(
     返回：
       (should_stop: bool, reason: str or None)
     """
+    if not cv_history or cv_history[-1] is None:
+        return False, "missing_current_scores"
     hist = [c for c in cv_history if c is not None]
     if not hist:
         return False, None
@@ -655,12 +656,10 @@ def check_termination(
     if fail_rate is not None and fail_rate >= MAX_PARSE_FAIL_RATE:
         return False, f"blocked_by_parse_fail_gate: fail_rate={fail_rate:.2%} >= {MAX_PARSE_FAIL_RATE:.0%}"
 
-    # 轨道1：收敛（CV < ε1 且 W 达标；W 缺失退化为只看 CV）
+    # 轨道1：收敛（CV < ε1 且 W 达标；W 缺失时不判收敛）
     if hist[-1] < eps1:
         if w is None:
-            # W 无法计算（LLM 表态缺失/网络波动）→ 退化为只看 CV，但标注缺失
-            return True, (f"converged: CV={hist[-1]:.4f} < eps1={eps1} "
-                          f"(W 无法计算: LLM 表态缺失/网络波动, 退化为只看 CV)")
+            return False, "no_rank_information"
         if w > W_THRESHOLD:
             return True, (f"converged: CV={hist[-1]:.4f} < eps1={eps1} "
                           f"且 W={w:.3f} > {W_THRESHOLD}")
@@ -878,7 +877,7 @@ class StanceTracker:
         lines = [f"=== StanceTracker Summary: {self.run_id} ==="]
         lines.append(f"Topic: {self.topic}")
         lines.append(f"Arguments: {len(self.arguments)} ({', '.join(self.arg_ids)})")
-        lines.append(f"CV history: {[f'{c:.4f}' if c else 'None' for c in self.cv_history]}")
+        lines.append(f"CV history: {[f'{c:.4f}' if c is not None else 'None' for c in self.cv_history]}")
 
         if self.cv_history:
             valid = [c for c in self.cv_history if c is not None]
@@ -902,74 +901,29 @@ class StanceTracker:
 
 
 def render_convergence_diagnostic(log_path: str) -> str:
-    """v0.13.2: 从 debate_stance_log.jsonl 生成「辩论收敛诊断」markdown 文本。
-
-    展示最终收敛状态（CV / W / 平均表态分）+ 最近轮次轨迹 + W 分档解读。
-    W=None 时标注「LLM 表态缺失（网络波动/解析失败），该轮退化为只看 CV」。
-    供报告生成时追加到报告末尾。
-    """
+    """Report each department separately, including missing observations."""
     try:
-        with open(log_path, encoding="utf-8") as f:
-            raw = f.read().strip().split("\n")
-    except (OSError, IOError):
+        stream = open(log_path, encoding="utf-8")
+    except OSError:
         return ""
-    rounds = []
-    for line in raw:
-        try:
-            j = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if j.get("event") == "round_cv":
-            rounds.append(j)
-    if not rounds:
+    last = {}
+    with stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event") == "round_cv":
+                last[row["run_id"]] = row
+    if not last:
         return ""
-
-    last = rounds[-1]
-    cv = last.get("cv_overall")
-    w = last.get("kendall_w")
-    mu = last.get("mean_stance")
-    term = (last.get("termination_shadow") or {}).get("reason", "")
-
-    def w_label(wv):
-        if wv is None:
-            return "N/A（LLM 表态缺失，退化为只看 CV）"
-        if wv > W_STRONG:
-            return f"{wv:.3f}（强一致）"
-        if wv > W_THRESHOLD:
-            return f"{wv:.3f}（偏强一致）"
-        return f"{wv:.3f}（不一致）"
-
-    lines = ["## 辩论收敛诊断", ""]
-    lines.append("辩论收敛由两个独立指标联合判定：**CV（变异系数，看打分离散度）** 与 **Kendall's W（协调系数，看排序一致性）**。")
-    lines.append("")
-    lines.append("| 指标 | 最终值 | 判定标准 |")
-    lines.append("|------|--------|---------|")
-    cv_cell = f"{cv:.4f}" if cv is not None else "N/A"
-    lines.append(f"| CV（变异系数） | {cv_cell} | < 0.07 判收敛 |")
-    lines.append(f"| W（Kendall's W） | {w_label(w)} | > 0.5 偏强一致，> 0.7 强一致 |")
-    mu_cell = f"{mu:.3f}" if mu is not None else "N/A"
-    lines.append(f"| 平均表态分 | {mu_cell} | 远离 3（中立）才是实质立场 |")
-    lines.append("")
-    if term:
-        lines.append(f"**收敛判定**：`{term}`")
-        lines.append("")
-
-    recent = rounds[-8:]
-    lines.append("**最近轮次轨迹**：")
-    lines.append("")
-    lines.append("| 轮次 | CV | W | 平均表态分 |")
-    lines.append("|------|----|----|-----------|")
-    for j in recent:
-        r = j.get("round")
-        c = j.get("cv_overall")
-        wj = j.get("kendall_w")
-        mj = j.get("mean_stance")
-        c_s = f"{c:.4f}" if c is not None else "N/A"
-        w_s = f"{wj:.3f}" if wj is not None else "N/A（缺失）"
-        m_s = f"{mj:.3f}" if mj is not None else "N/A"
-        lines.append(f"| R{r} | {c_s} | {w_s} | {m_s} |")
-    lines.append("")
-    lines.append("> 说明：W=N/A 表示该轮 LLM 表态缺失（网络波动/解析失败），该轮退化为只看 CV。")
+    lines = ["## 辩论收敛诊断", "", "评分一致性仅描述角色意见，不能替代文献核验。", "",
+             "| 部门运行 | 轮 | CV | W | 平均分 | 规则信号 |", "|---|---|---|---|---|---|"]
+    for key, row in last.items():
+        values = [row.get(k) for k in ("cv_overall","kendall_w","mean_stance")]
+        cells = " | ".join(f"{v:.3f}" if v is not None else "N/A" for v in values)
+        reason = (row.get("termination_shadow") or {}).get("reason") or "continue"
+        lines.append(f"| {key} | {row['round']} | {cells} | {reason.replace('|', '/')} |")
     return "\n".join(lines)
 
 
@@ -1032,7 +986,7 @@ if __name__ == "__main__":
 
     # 测试 check_termination
     hist_converge = [0.35, 0.22, 0.12, 0.05]
-    stop, reason = check_termination(hist_converge)
+    stop, reason = check_termination(hist_converge, w=0.9)
     print(f"termination (converge): stop={stop}, reason={reason}")
     assert stop is True
 
@@ -1053,12 +1007,12 @@ if __name__ == "__main__":
     assert stop4 is False and "blocked_by_parse_fail_gate" in reason4
 
     # 失败率门边缘：刚好 < 20% → 不拦截
-    stop5, reason5 = check_termination(hist_low_cv, fail_rate=0.19)
+    stop5, reason5 = check_termination(hist_low_cv, fail_rate=0.19, w=0.9)
     print(f"termination (fail_rate 0.19, pass): stop={stop5}, reason={reason5}")
     assert stop5 is True and "converged" in reason5
 
     # 无 fail_rate（默认 None）→ 不过门，正常判定
-    stop6, reason6 = check_termination(hist_low_cv)
+    stop6, reason6 = check_termination(hist_low_cv, w=0.9)
     assert stop6 is True and "converged" in reason6
 
     # ── 轨道2b 复合僵局：用合成数据回放 ──
