@@ -84,6 +84,9 @@ def _register_tool(name: str, description: str, input_schema: dict, handler):
     })
 
 
+from consensus.tools import register as register_decision_tools
+register_decision_tools(_register_tool)
+
 # ── Background job management (long-running pipeline runs) ────────────────
 # run_full_pipeline 现在异步启动: 立即返回 job_id, 用 get_job_status 轮询结果。
 JOBS: dict[str, dict[str, Any]] = {}
@@ -169,6 +172,7 @@ async def _subprocess_run(cmd: list[str], timeout: int = 1800) -> dict:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
+        await proc.wait()
         return {
             "status": "error",
             "error": f"Timeout after {timeout}s",
@@ -409,7 +413,12 @@ async def _handle_run_full_pipeline(params: dict) -> str:
                                                 timeout=43200)
             else:
                 result = await _run_v1_pipeline(topic, lang, timeout=21600)
-            JOBS[job_id]["status"] = "done"
+            parsed = json.loads(result)
+            if parsed.get("status") != "success":
+                JOBS[job_id]["status"] = "error"
+                JOBS[job_id]["error"] = parsed.get("error") or parsed.get("stderr_tail") or "Pipeline failed"
+            else:
+                JOBS[job_id]["status"] = "done"
             JOBS[job_id]["result"] = result
         except Exception as e:
             JOBS[job_id]["status"] = "error"

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Consensus · 决策工作台</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <svg
+          width="32"
+          height="32"
+          viewBox="0 0 32 32"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.7"
+        >
+          <circle cx="11" cy="16" r="9" />
+          <circle cx="21" cy="16" r="9" /></svg
+        >Consensus
+      </div>
+      <button id="new">＋ 新建决策</button>
+      <h3>最近的决策</h3>
+      <nav id="recent"></nav>
+      <small>本地保存 · 无自动 API 调用</small>
+    </aside>
+    <main>
+      <header>
+        <span id="crumb">决策工作台</span>
+        <div>
+          <button id="refresh">刷新</button
+          ><button id="demo">运行离线演示</button>
+        </div>
+      </header>
+      <div role="alert" id="error" hidden></div>
+      <article id="content"></article>
+    </main>
+  </body>
+</html>

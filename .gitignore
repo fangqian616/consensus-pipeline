@@ -95,3 +95,9 @@ render_brain_emoji.py
 render_dsh_cover.py
 render_dsh_whale_transparent.py
 ds_market_score.py
+# Local decision history
+.decision-data/
+!consensus/__init__.py
+!consensus/__main__.py
+!tests/__init__.py
+profiles.local.json
