@@ -52,6 +52,15 @@ def markdown(view):
             "角色一致不表示事实已经核实，材料编号仅用于追溯。"
         ),
     ]
+    if view.get("changes"):
+        lines += ["", "## 首选变化", ""]
+        for change in view["changes"]:
+            before = " / ".join(change["before"] or ["弃权"])
+            after = " / ".join(change["after"] or ["弃权"])
+            lines.append(
+                f"- 第 {change['round']} 轮 · {_cell(change['role'])}　"
+                f"{_cell(before)} → {_cell(after)}。{_cell(change['reply'])}"
+            )
     for rnd in reversed(view["history"]):
         lines += ["", f"## 第 {rnd['number']} 轮 · {LABELS[rnd['outcome']]}", ""]
         if rnd["ranking"]:

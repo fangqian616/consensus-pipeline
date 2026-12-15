@@ -19,9 +19,9 @@ def main():
         description="多角色决策工作台，默认离线。只有 run 调用模型。"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("web", help="启动本地工作台").add_argument(
-        "--port", type=int, default=8765
-    )
+    web = sub.add_parser("web", help="启动本地工作台")
+    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--open", action="store_true", help="自动打开浏览器")
     sub.add_parser("demo", help="运行离线示例")
     sub.add_parser("list", help="最近的会话")
     sub.add_parser("new", help="从 JSON 建立会话").add_argument("file")
@@ -48,7 +48,7 @@ def main():
     if a.cmd == "web":
         from .server import serve
 
-        return serve(a.port)
+        return serve(a.port, open_browser=a.open)
     if a.cmd == "run":
         from .models import run
 

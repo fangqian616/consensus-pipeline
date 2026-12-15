@@ -215,12 +215,28 @@ def submit(state, number, role, response):
     }
 
 
+def changes(history):
+    """Keep changes of mind and the role's own explanation traceable."""
+    for before, after in zip(history, history[1:]):
+        for role, preference in after["preferences"].items():
+            old = before["preferences"][role]
+            if old != preference:
+                yield {
+                    "round": after["number"],
+                    "role": role,
+                    "before": old,
+                    "after": preference,
+                    "reply": after["votes"][role]["reply"],
+                }
+
+
 def public(state):
     cfg, history = state["config"], state["history"]
     return {
         "config": cfg,
         "history": history,
         "decision": state.get("decision"),
+        "changes": list(changes(history)),
         "stop": state["stop"],
         "round": None if state["stop"] else len(history) + 1,
         "waiting": []

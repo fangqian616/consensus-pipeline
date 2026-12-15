@@ -124,7 +124,7 @@ async function create(name) {
   ${area("criteria", "评价标准 = 权重 <small>越高越好</small>", pairs(c.criteria), 3)}</div>
   ${area("roles", "角色 = 职责 <small>每行一位评审</small>", pairs(c.roles), 3)}
   ${area("evidence", "材料编号 = 内容 <small>可选，每行一条</small>", pairs(c.evidence || {}))}
-  <div class="row"><label>最多轮数<input id="rounds" type="number" min="2" max="8" value="3"></label>
+  <div class="row"><label>最多轮数<input id="rounds" type="number" min="2" max="8" value="${c.rounds ?? 3}"></label>
   <button id="start" class="primary">创建决策 →</button></div></section>`;
   bind("launch", () => create("launch"));
   bind("story", () => create("storyboard"));
@@ -208,7 +208,18 @@ async function render(view) {
       : ""
   }
   <details><summary>角色、材料和会话 ID</summary><p>${esc(pairs(c.roles))}</p><p>${esc(pairs(c.evidence))}</p><code>${view.id}</code></details>
-  <div id="active"></div><p class="muted">综合分为角色等权的加权评分，满分 5 分。弃权不计分，首选票只计唯一首选。评分不代表事实可信度。</p>
+  <div id="active"></div>
+  ${
+    view.changes.length
+      ? `<section><h2>首选变化</h2>${view.changes
+          .map(
+            (x) =>
+              `<p><span class="pill">第 ${x.round} 轮 · ${esc(x.role)}</span> ${esc(x.before?.join(" / ") || "弃权")} → <strong>${esc(x.after?.join(" / ") || "弃权")}</strong>　${esc(x.reply)}</p>`,
+          )
+          .join("")}</section>`
+      : ""
+  }
+  <p class="muted">综合分为角色等权的加权评分，满分 5 分。弃权不计分，首选票只计唯一首选。评分不代表事实可信度。</p>
   ${[...view.history]
     .reverse()
     .map((r) => roundView(r, c))
@@ -248,6 +259,7 @@ async function form(view) {
   const role = $("role").value,
     c = view.config,
     keys = Object.keys(c.criteria);
+  $("form").textContent = "正在加载角色任务…";
   const task = await api("task", { id: view.id, role });
   if (current !== view || $("role").value !== role) return;
   $("form").innerHTML = `<p>${esc(c.roles[role])}</p>

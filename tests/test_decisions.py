@@ -107,6 +107,22 @@ class DecisionRules(unittest.TestCase):
                 self.assertIsNone(r["recommendation"])
                 self.assertEqual(r["stop"], "round_limit")
 
+    def test_change_including_abstention(self):
+        r = play([(vote(scores=None), vote()), (vote(), vote())])
+        self.assertEqual(
+            r["changes"],
+            [
+                {
+                    "round": 2,
+                    "role": "x",
+                    "before": None,
+                    "after": ["A"],
+                    "reply": "check it",
+                }
+            ],
+        )
+        self.assertIn("弃权 → A。check it", markdown({"id": "test", **r}))
+
     def test_reversal(self):
         r = play([(vote(), vote()), (vote(1, 5), vote(1, 5))])
         self.assertEqual(r["history"][-1]["outcome"], "unstable")
@@ -203,6 +219,28 @@ class Persistence(unittest.TestCase):
                 server.shutdown()
         self.assertEqual(requests, [("/v1/chat/completions", r) for r in "xyxy"])
         self.assertEqual(result["stop"], "stable")
+
+    def test_decision_only_mcp(self):
+        query = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        res = subprocess.run(
+            [sys.executable, "-S", "mcp_server.py", "--decisions-only"],
+            cwd=ROOT,
+            input=(query + "\n").encode(),
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        tools = json.loads(res.stdout)["result"]["tools"]
+        self.assertEqual(
+            {t["name"] for t in tools},
+            {
+                "start_decision",
+                "get_decision_task",
+                "submit_decision",
+                "get_decision",
+                "decision_report",
+            },
+        )
 
     def test_mcp_stdio(self):
         with subprocess.Popen(

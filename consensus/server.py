@@ -66,9 +66,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_data(result)
 
 
-def serve(port):
+def serve(port, open_browser=False):
+    if not 0 <= port <= 65535:
+        raise ValueError("端口应在 0 到 65535 之间")
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
-        print(f"打开 http://127.0.0.1:{server.server_port}   Ctrl+C 退出", flush=True)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"打开 {url}   Ctrl+C 退出", flush=True)
+        if open_browser:
+            import threading
+            import webbrowser
+
+            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:

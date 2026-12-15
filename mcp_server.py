@@ -86,6 +86,7 @@ def _register_tool(name: str, description: str, input_schema: dict, handler):
 
 from consensus.tools import register as register_decision_tools
 register_decision_tools(_register_tool)
+DECISION_TOOLS = TOOLS.copy()
 
 # ── Background job management (long-running pipeline runs) ────────────────
 # run_full_pipeline 现在异步启动: 立即返回 job_id, 用 get_job_status 轮询结果。
@@ -751,6 +752,13 @@ async def main():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Consensus stdio server")
+    parser.add_argument("--decisions-only", action="store_true",
+                        help="Expose only the five local decision tools")
+    if parser.parse_args().decisions_only:
+        TOOLS = DECISION_TOOLS
     print(
         f"[consensus-pipeline-mcp] v{SERVER_INFO['version']} starting — {len(TOOLS)} tools registered",
         file=sys.stderr,

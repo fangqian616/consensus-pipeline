@@ -15,6 +15,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _profile(role, profiles):
     p = profiles.get(role, profiles.get("default", {}))
+    if not isinstance(p, dict) or set(p) - {"base_url", "model", "key_env"}:
+        raise ValueError(f"{role} 的配置只允许 base_url、model、key_env")
+    if any(not isinstance(v, str) or not v.strip() for v in p.values()):
+        raise ValueError(f"{role} 的模型设置需要非空字符串")
     base = p.get(
         "base_url", os.getenv("CONSENSUS_BASE_URL", "https://api.deepseek.com/v1")
     ).rstrip("/")
@@ -73,7 +77,9 @@ def run(id, profiles, budget):
     view = sessions.get(id)
     if view["stop"]:
         return view
-    if set(profiles) - set(view["config"]["roles"]) - {"default"}:
+    if not isinstance(profiles, dict) or set(profiles) - set(
+        view["config"]["roles"]
+    ) - {"default"}:
         raise ValueError("模型配置包含未知角色")
     routes = {role: _profile(role, profiles) for role in view["config"]["roles"]}
     for _ in range(budget):
